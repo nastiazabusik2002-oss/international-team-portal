@@ -1652,6 +1652,29 @@ body.theme-light #burger-panel{background:rgba(240,235,255,.97)}
 </div>
 
 <!-- ADD AGENT MODAL -->
+<div class="modal-ov" id="exp-modal">
+  <div class="modal">
+    <h3>⏳ ВИДАЛИТИ ПІЗНІШЕ</h3>
+    <p id="exp-who" style="margin:-4px 0 12px;color:var(--muted);font-size:13px"></p>
+    <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px">
+      <button class="btn-sm blue" type="button" onclick="expPreset('w1')">через тиждень</button>
+      <button class="btn-sm blue" type="button" onclick="expPreset('w2')">через 2 тижні</button>
+      <button class="btn-sm blue" type="button" onclick="expPreset('m1')">через місяць</button>
+      <button class="btn-sm blue" type="button" onclick="expPreset('eom')">в кінці цього місяця</button>
+      <button class="btn-sm blue" type="button" onclick="expPreset('eonm')">в кінці наступного місяця</button>
+    </div>
+    <div class="modal-grid">
+      <div class="field full"><label>Останній день у порталі</label><input type="date" id="exp-date"></div>
+    </div>
+    <p style="font-size:12px;color:var(--muted);margin:8px 0 0">Агент працює і бачить портал до кінця цього дня. Наступного дня він зникне зі списку входу й з команди — так само, як після кнопки «Видалити».</p>
+    <div class="modal-actions">
+      <button class="btn-sm red" id="exp-cancel-timer" style="margin-right:auto;display:none" onclick="cancelExpiry(_expEmpId)">✕ Прибрати таймер</button>
+      <button class="btn-cancel" onclick="closeModal('exp-modal')">Закрити</button>
+      <button class="btn-save" onclick="saveExpiry()">Зберегти</button>
+    </div>
+  </div>
+</div>
+
 <div class="modal-ov" id="add-modal">
   <div class="modal">
     <h3>НОВИЙ АГЕНТ</h3>
@@ -2020,6 +2043,7 @@ async function loadIsolatedRows(){
     const [notesWishesRes, annRes] = await Promise.all([
       fetch(SB_URL+'/rest/v1/portal_data?key=like.*_v1_*&select=key,value', {headers:SB_HDR}),
       fetch(SB_URL+'/rest/v1/portal_data?key=eq.announcements_v1&select=value', {headers:SB_HDR}),
+      loadStaffExpiry(),
     ]);
     const notesRes = { ok: notesWishesRes.ok, _rows: null };
     const wishesRes = { ok: notesWishesRes.ok, _rows: null };
@@ -2075,6 +2099,113 @@ async function loadIsolatedRows(){
       }
     }
   }catch(e){ console.warn('[loadIsolatedRows]', e); }
+  try{ await applyStaffExpiry(); }catch(e){ console.warn('[applyStaffExpiry]', e); }
+}
+
+// ══ ТАЙМЕР ВИДАЛЕННЯ АГЕНТА ══
+// Окремий запис staffexp_v1 (НЕ в portal_v6) — щоб не чіпати merge-логіку saveDB/autoRefreshDB
+// і щоб застарілий локальний стан іншого користувача не стер таймер.
+// Формат: {timers:{[empId]:{at:<ms кінця останнього дня>, teamId, setAt}}, _savedAt}
+const STAFF_EXP_KEY = 'staffexp_v1';
+let STAFF_EXP = {};
+
+async function loadStaffExpiry(){
+  try{
+    const r = await fetch(SB_URL+'/rest/v1/portal_data?key=eq.'+STAFF_EXP_KEY+'&select=value', {headers:SB_HDR});
+    if(!r.ok) return;
+    const rows = await r.json();
+    STAFF_EXP = (rows.length && rows[0].value) ? (JSON.parse(rows[0].value).timers || {}) : {};
+  }catch(e){ console.warn('[loadStaffExpiry]', e); }
+}
+
+// Змінює один таймер: свіжий запис із сервера → правка → запис (таймери інших не затираємо)
+async function updateStaffExpiry(empId, timer){
+  await loadStaffExpiry();
+  const timers = Object.assign({}, STAFF_EXP);
+  if(timer) timers[String(empId)] = timer; else delete timers[String(empId)];
+  const res = await fetch(SB_URL+'/rest/v1/portal_data', {
+    method:'POST',
+    headers:{...SB_HDR,'Prefer':'resolution=merge-duplicates,return=minimal'},
+    body: JSON.stringify({key: STAFF_EXP_KEY, value: JSON.stringify({timers, _savedAt: Date.now()})})
+  });
+  if(!res.ok) throw new Error('save '+res.status);
+  STAFF_EXP = timers;
+}
+
+function expiryOf(empId){ return STAFF_EXP[String(empId)] || null; }
+
+// Прострочені агенти: прибираємо з db.staff. Тімлід своєї команди зберігає це в базу і чистить таймер;
+// у решти — лише локально (щоб не бачили і не могли увійти), запис зробить тімлід.
+async function applyStaffExpiry(){
+  if(!db || !db.staff) return;
+  const now = Date.now();
+  const expired = db.staff.filter(s=>{ const t = expiryOf(s.id); return t && t.at <= now; });
+  // Таймери агентів, яких уже немає, — прибирає тімлід їхньої команди
+  const orphan = Object.keys(STAFF_EXP).filter(id=>!db.staff.some(s=>String(s.id)===id));
+  if(!expired.length && !(me && me.type==='admin' && orphan.length)) return;
+  const ids = new Set(expired.map(s=>s.id));
+  // Якщо прострочений сам залогінений агент — виходимо
+  if(me && me.data && ids.has(me.data.id)){ db.staff = db.staff.filter(s=>!ids.has(s.id)); logout(); return; }
+  db.staff = db.staff.filter(s=>!ids.has(s.id));
+  if(me && me.type==='admin'){
+    const mine = expired.filter(s=>(s.teamId||1)===me.teamId);
+    if(mine.length) await saveDB();
+    const clean = [...mine.map(s=>String(s.id)), ...orphan.filter(id=>(STAFF_EXP[id]||{}).teamId===me.teamId)];
+    for(const id of clean){ try{ await updateStaffExpiry(id, null); }catch(e){ console.warn('[staffExpiry] cleanup', e); } }
+    if(mine.length) console.info('[staffExpiry] видалено за таймером:', mine.map(s=>s.name).join(', '));
+  }
+  if(typeof renderAdmStaff==='function' && document.getElementById('adm-staff-list')) renderAdmStaff();
+}
+
+// Перевірка раз на 10 хв: щоб таймер спрацював і тоді, коли портал відкритий днями без змін у базі
+setInterval(async ()=>{ try{ await loadStaffExpiry(); await applyStaffExpiry(); }catch(e){} }, 10*60*1000);
+
+let _expEmpId = null;
+function _ymd(d){ return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0'); }
+function openExpiry(id){
+  const e = myStaff().find(s=>s.id===id); if(!e) return;
+  _expEmpId = id;
+  document.getElementById('exp-who').textContent = e.name;
+  const t = expiryOf(id);
+  document.getElementById('exp-date').value = t ? _ymd(new Date(t.at)) : '';
+  document.getElementById('exp-date').min = _ymd(new Date());
+  document.getElementById('exp-cancel-timer').style.display = t ? '' : 'none';
+  document.getElementById('exp-modal').classList.add('open');
+}
+function expPreset(k){
+  const d = new Date(); d.setHours(12,0,0,0);
+  if(k==='w1') d.setDate(d.getDate()+7);
+  else if(k==='w2') d.setDate(d.getDate()+14);
+  else if(k==='m1') d.setMonth(d.getMonth()+1);
+  else if(k==='eom') { d.setMonth(d.getMonth()+1, 0); }
+  else if(k==='eonm') { d.setMonth(d.getMonth()+2, 0); }
+  document.getElementById('exp-date').value = _ymd(d);
+}
+async function saveExpiry(){
+  const v = document.getElementById('exp-date').value;
+  if(!v){ alert('Оберіть дату'); return; }
+  const [y,m,d] = v.split('-').map(Number);
+  const at = new Date(y, m-1, d, 23, 59, 59).getTime();
+  if(at < Date.now()){ alert('Дата вже минула — для видалення зараз скористайтесь кнопкою «Видалити»'); return; }
+  const e = myStaff().find(s=>s.id===_expEmpId); if(!e) return;
+  try{ await updateStaffExpiry(e.id, {at, teamId: e.teamId||1, setAt: Date.now()}); }
+  catch(err){ alert('Не вдалося зберегти таймер, спробуйте ще раз'); return; }
+  closeModal('exp-modal');
+  renderAdmStaff();
+}
+async function cancelExpiry(id){
+  const e = myStaff().find(s=>s.id===id); if(!e) return;
+  if(!confirm(`Скасувати таймер видалення для ${e.name}?`)) return;
+  try{ await updateStaffExpiry(id, null); }catch(err){ alert('Не вдалося скасувати, спробуйте ще раз'); return; }
+  closeModal('exp-modal');
+  renderAdmStaff();
+}
+function expiryChip(id){
+  const t = expiryOf(id); if(!t) return '';
+  const d = new Date(t.at);
+  const days = Math.max(0, Math.ceil((t.at - Date.now())/86400000));
+  const when = String(d.getDate()).padStart(2,'0')+'.'+String(d.getMonth()+1).padStart(2,'0');
+  return `<div style="margin-top:3px;font-size:11px;color:#fb923c;font-weight:600;white-space:nowrap">⏳ до ${when} · ${days===0?'сьогодні':days+' дн.'}</div>`;
 }
 
 async function saveDB(){
@@ -6215,7 +6346,7 @@ function renderAdmin(){
 function renderAdmStaff(){
   document.getElementById('adm-staff-list').innerHTML=myStaff().map(e=>`
     <tr>
-      <td><b>${e.name}</b></td>
+      <td><b>${e.name}</b>${expiryChip(e.id)}</td>
       <td style="color:var(--muted)">${e.role||'Агент'}</td>
       <td style="font-family:'DM Mono',monospace;color:var(--muted)">${e.bday||'—'}</td>
       <td style="font-family:'DM Mono',monospace">${e.rate||402} ₴</td>
@@ -6224,6 +6355,7 @@ function renderAdmStaff(){
       <td style="font-family:'DM Mono',monospace;color:var(--muted)">${e.pass}</td>
       <td style="display:flex;gap:6px;flex-wrap:wrap">
         <button class="btn-sm blue" onclick="openEmpModal(${e.id})">✏️ Редагувати</button>
+        <button class="btn-sm blue" onclick="openExpiry(${e.id})" ${expiryOf(e.id)?'style="color:#fb923c;border-color:#fb923c"':''}>${expiryOf(e.id)?'⏳ Таймер':'⏳ Видалити пізніше'}</button>
         <button class="btn-sm red" onclick="removeAgent(${e.id})">🗑 Видалити</button>
       </td>
     </tr>`).join('');
@@ -6933,6 +7065,7 @@ async function removeAgent(id){
   if(!confirm(`Видалити ${emp.name}? Це незворотна дія.`)) return;
   db.staff=db.staff.filter(s=>s.id!==id);
   await saveDB();
+  if(expiryOf(id)){ try{ await updateStaffExpiry(id, null); }catch(e){} }
   renderAdmStaff();
   buildLoginSel();
 }
